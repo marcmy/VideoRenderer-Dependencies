@@ -102,14 +102,13 @@ def check_zizmor(document):
             require(owner == action and SHA.fullmatch(revision), 'Audit actions require reviewed full SHA pins')
         require(set(checkout) == {'name', 'uses', 'with'} and checkout['with'] == {'persist-credentials': 'false'},
                 'Audit checkout must use current revision without persistent credentials')
-        require(set(audit) == ({'name', 'uses', 'with', 'continue-on-error'} if pr else {'name', 'uses', 'with'}),
+        require(set(audit) == {'name', 'uses', 'with'},
                 'Unexpected scanner configuration')
         inputs = dict(audit['with'])
         version = inputs.pop('version', '')
         require(re.fullmatch(r'v?\d+\.\d+\.\d+', version), 'Scanner version must be pinned')
         expected_inputs = {'min-severity': 'medium', 'min-confidence': 'high'}
         if pr:
-            require(audit['continue-on-error'] == 'true', 'PR findings must remain advisory')
             expected_inputs.update({'advanced-security': 'false', 'annotations': 'true'})
         require(inputs == expected_inputs, 'Unexpected scanner inputs or token override')
 
@@ -150,8 +149,9 @@ class ContractTests(unittest.TestCase):
         def extra_step(doc): doc['jobs']['zizmor']['steps'].append({'run': 'echo unexpected'})
         def token_override(doc): doc['jobs']['zizmor']['steps'][1]['with']['token'] = 'unexpected'
         def persisted_token(doc): doc['jobs']['zizmor-pr']['steps'][0]['with']['persist-credentials'] = 'true'
+        def advisory_scan(doc): doc['jobs']['zizmor-pr']['steps'][1]['continue-on-error'] = 'true'
         for mutation in [pr_write, publish_write, unsafe_event, unsafe_guard, floating_action, extra_step,
-                         token_override, persisted_token]:
+                         token_override, persisted_token, advisory_scan]:
             with self.subTest(mutation=mutation.__name__):
                 document = copy.deepcopy(self.zizmor)
                 mutation(document)

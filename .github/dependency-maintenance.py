@@ -76,8 +76,47 @@ def check_publisher(document):
     require(jobs['publish']['if'].startswith("always() && needs.plan.outputs.needed == 'true'"), 'No publication without successful planning')
 
 
+def check_zizmor(document):
+    # This audit may publish SARIF, never repository contents or release assets.
+    require(document.get('permissions') == {}, 'Audit workflow must default to no permissions')
+    require(document.get('on') == {
+        'workflow_dispatch': '', 'pull_request': '', 'push': {'branches': ['main']},
+        'schedule': [{'cron': '23 7 * * 1'}],
+    }, 'Unexpected audit triggers')
+    require(set(document) == {'name', 'on', 'permissions', 'jobs'}, 'Unexpected audit workflow configuration')
+    jobs = document['jobs']
+    require(set(jobs) == {'zizmor-pr', 'zizmor'}, 'Unexpected audit job')
+    for name, job in jobs.items():
+        pr = name == 'zizmor-pr'
+        expected_if = ("github.event_name == 'pull_request'" if pr else
+                       "github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch")
+        expected_permissions = {'contents': 'read'} if pr else {'contents': 'read', 'security-events': 'write'}
+        require(set(job) == {'name', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'steps'}, 'Unexpected audit job configuration')
+        require(job['if'] == expected_if, 'Audit must preserve event and branch boundaries')
+        require(job['permissions'] == expected_permissions, 'Audit permissions exceed reviewed scope')
+        require(job['runs-on'] == 'ubuntu-24.04' and job['timeout-minutes'] == '10', 'Unexpected audit runner or timeout')
+        require(len(job['steps']) == 2, 'Unexpected audit step')
+        checkout, audit = job['steps']
+        for step, action in [(checkout, 'actions/checkout'), (audit, 'zizmorcore/zizmor-action')]:
+            owner, revision = step.get('uses', '@').rsplit('@', 1)
+            require(owner == action and SHA.fullmatch(revision), 'Audit actions require reviewed full SHA pins')
+        require(set(checkout) == {'name', 'uses', 'with'} and checkout['with'] == {'persist-credentials': 'false'},
+                'Audit checkout must use current revision without persistent credentials')
+        require(set(audit) == ({'name', 'uses', 'with', 'continue-on-error'} if pr else {'name', 'uses', 'with'}),
+                'Unexpected scanner configuration')
+        inputs = dict(audit['with'])
+        version = inputs.pop('version', '')
+        require(re.fullmatch(r'v?\d+\.\d+\.\d+', version), 'Scanner version must be pinned')
+        expected_inputs = {'min-severity': 'medium', 'min-confidence': 'high'}
+        if pr:
+            require(audit['continue-on-error'] == 'true', 'PR findings must remain advisory')
+            expected_inputs.update({'advanced-security': 'false', 'annotations': 'true'})
+        require(inputs == expected_inputs, 'Unexpected scanner inputs or token override')
+
+
 class ContractTests(unittest.TestCase):
     publisher = None
+    zizmor = None
 
     def test_valid_configuration(self):
         check_publisher(self.publisher)
@@ -99,6 +138,25 @@ class ContractTests(unittest.TestCase):
                 mutation(document)
                 with self.assertRaises(ValueError): check_publisher(document)
 
+    def test_valid_audit(self):
+        check_zizmor(self.zizmor)
+
+    def test_reject_unsafe_audit(self):
+        def pr_write(doc): doc['jobs']['zizmor-pr']['permissions']['security-events'] = 'write'
+        def publish_write(doc): doc['jobs']['zizmor']['permissions']['contents'] = 'write'
+        def unsafe_event(doc): doc['on']['pull_request_target'] = ''
+        def unsafe_guard(doc): doc['jobs']['zizmor']['if'] += ' || true'
+        def floating_action(doc): doc['jobs']['zizmor']['steps'][1]['uses'] = 'zizmorcore/zizmor-action@v0.8.1'
+        def extra_step(doc): doc['jobs']['zizmor']['steps'].append({'run': 'echo unexpected'})
+        def token_override(doc): doc['jobs']['zizmor']['steps'][1]['with']['token'] = 'unexpected'
+        def persisted_token(doc): doc['jobs']['zizmor-pr']['steps'][0]['with']['persist-credentials'] = 'true'
+        for mutation in [pr_write, publish_write, unsafe_event, unsafe_guard, floating_action, extra_step,
+                         token_override, persisted_token]:
+            with self.subTest(mutation=mutation.__name__):
+                document = copy.deepcopy(self.zizmor)
+                mutation(document)
+                with self.assertRaises(ValueError): check_zizmor(document)
+
     def test_reject_duplicate_security_keys(self):
         with self.assertRaises(ValueError):
             yaml.load('permissions: {contents: read, contents: write}', Loader=UniqueLoader)
@@ -110,8 +168,9 @@ def main():
     args = parser.parse_args()
     documents = {path.name: yaml.load(path.read_text(), Loader=UniqueLoader)
                  for path in sorted((ROOT/'.github/workflows').glob('*.yml'))}
-    require(set(documents) == {'publish.yml', 'validate.yml'}, 'Unexpected workflow requires explicit maintenance review')
+    require(set(documents) == {'publish.yml', 'validate.yml', 'zizmor.yml'}, 'Unexpected workflow requires explicit maintenance review')
     check_publisher(documents['publish.yml'])
+    check_zizmor(documents['zizmor.yml'])
     check_actions(documents['validate.yml'])
     validation = documents['validate.yml']
     require(set(validation['on']) == {'pull_request', 'push', 'workflow_dispatch'}, 'Missing maintenance validation triggers')
@@ -123,6 +182,7 @@ def main():
     print('Workflow syntax, action pins, source binding and permissions verified.')
     if args.self_test:
         ContractTests.publisher = documents['publish.yml']
+        ContractTests.zizmor = documents['zizmor.yml']
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ContractTests))
         if not result.wasSuccessful(): raise SystemExit(1)
 
